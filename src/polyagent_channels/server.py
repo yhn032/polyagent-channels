@@ -1,6 +1,7 @@
 """HTTP, WebSocket and official MCP transports over shared channel operations."""
 import contextlib
 import functools
+import inspect
 import json
 import logging
 
@@ -17,7 +18,9 @@ from polyagent_channels.harness import download, setup_help
 from polyagent_channels.stdio_tools import ANNOUNCEMENT_NOTICE, PEER_TRUST
 from polyagent_channels.client_config import SERVICE_URL_FORM, TRANSPORT_TRUST, ConfigError, service_url
 from polyagent_channels.identity import DEFAULT_CONVERSATION, MAX_IDENTIFIER_LENGTH, MAX_MEMBER_LABEL_BYTES, MAX_SESSION_ID_LENGTH, MAX_SESSION_TOPICS
-from polyagent_channels.auth import ERRORS, CredentialAuth, load_key
+from polyagent_channels.auth import ACCESS_SCOPE, ERRORS, CredentialAuth, load_key
+from polyagent_channels import access
+from polyagent_channels.access import AccessRefused, TokenConflict, require_channel
 from polyagent_channels.persistence import (
     MAX_TEXT,
     READ_CURSOR,
@@ -30,6 +33,10 @@ from polyagent_channels.persistence import (
     REMEMBERED_SESSION_DAYS,
     MAX_SESSION_TTL,
     MAX_CLIENT_LABEL_BYTES,
+    SESSION_CONTENDED,
+    SESSION_NOT_OWNED,
+    SessionContended,
+    SessionNotOwned,
     StorageStateError,
     lifecycle,
     channel_key,
@@ -38,6 +45,7 @@ from polyagent_channels.persistence import (
     configure_storage,
     lease_session,
     list_sessions,
+    release_session,
     ping_storage,
     publish,
     receive,
@@ -56,7 +64,12 @@ GET /harness and /harness.sha256 return 503 when the artifact is unavailable.
 GET /help returns 400 when the address the request reports, its origin with X-Forwarded-Prefix
 as the path, is refused, and 503 when the artifact is unavailable.
 All other HTTP/MCP requests and WebSocket handshakes require
-Authorization: Bearer <container-owned shared key>. {TRANSPORT_TRUST}
+Authorization: Bearer <container-owned shared key or installation token>. {TRANSPORT_TRUST}
+A token reaches only the channels granted to it: on any other channel the message,
+cursor and MCP tools/call requests are refused with 403 {access.NOT_GRANTED}, and a
+subscription receives {{"error":"{access.NOT_GRANTED}"}} and is closed with 1008.
+GET /access returns {{"channels":[...]}} granted to the bearer, or {{"channels":null}}
+for the shared key, which reaches every channel.
 GET /status authenticates and returns {{"status":"ready"}} when Redis answers.
 Service readiness does not establish reception or an online peer.
 {PEER_TRUST}
@@ -105,8 +118,23 @@ state {AWAY_STATE}, a named session whose lease lapsed after it last announced
 announced the same name later or holds an unexpired non-closed lease with it.
 An {AWAY_STATE} row's last_seen_ms is its last announcement; its ttl_seconds and
 expires_at_ms describe that memory. The CLI peers command uses this list.
+With a token, GET /sessions lists only sessions that announced a topic on a granted
+channel, and POST /sessions stores only such topics, returning the others as
+refused_topics, and each listed session shows only its topics on granted channels; names
+and away rows are decided among those sessions. A session ID belongs to the first bearer
+that announced it while it is remembered; another bearer's announcement of it is refused
+with 403 {SESSION_NOT_OWNED}, and contended announcements with 409 {SESSION_CONTENDED}.
+A waiting read, MCP receive included, and each subscription batch check the grant again
+before they answer.
 
-HTTP errors: 400 invalid input, 401 unauthorized, 411 missing MCP Content-Length,
+The shared key alone administers tokens ({access.ADMIN_ONLY} otherwise):
+GET /admin/tokens lists names and channels; POST /admin/tokens {{"name":"n","channels":["c"]}}
+returns the token once; POST /admin/tokens/{{name}} {{"grant":["c"]}} or {{"withdraw":["c"]}}
+changes its channels; DELETE /admin/tokens/{{name}} revokes it; DELETE
+/admin/sessions/{{session_id}}/owner releases a session ID to its next announcer. An unknown name is
+409 {access.TOKEN_UNKNOWN}; issuing a name in use is 409 {access.TOKEN_EXISTS}.
+
+HTTP errors: 400 invalid input, 401 unauthorized, 403 refused access, 409 token conflict, 411 missing MCP Content-Length,
 413 oversized body, 503 Redis unavailable or storage state: <cause>
 (operator repair; see REFERENCE.md). WebSocket validation/storage errors send an
 error then close 1008/1011; unauthorized handshakes are refused. MCP failures
@@ -167,23 +195,53 @@ def storage_masked_tool(operation):
     return tool
 
 
+def granted_after_wait(operation):
+    """A read can wait; a grant withdrawn or a token revoked meanwhile refuses what arrived, as on HTTP."""
+    @functools.wraps(operation)
+    async def tool(*arguments, **options):
+        page = await operation(*arguments, **options)
+        channel = inspect.signature(operation).bind(*arguments, **options).arguments['channel']
+        require_channel(await request_access(mcp.get_context().request_context.request).current(), channel)
+        return page
+    return tool
+
+
 mcp = FastMCP('Polyagent Channels', stateless_http=True, json_response=True,
               transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 mcp.tool()(storage_masked_tool(publish))
-mcp.tool()(storage_masked_tool(receive))
+mcp.tool()(storage_masked_tool(granted_after_wait(receive)))
 mcp_app = mcp.streamable_http_app()
 NESTING_ERROR = {'jsonrpc': '2.0', 'id': 'server-error',
                  'error': {'code': -32700, 'message': 'Parse error: JSON nesting is too deep'}}
 
 
-def nested_too_deeply(body):
+class NestedTooDeeply(ValueError):
+    pass
+
+
+def mcp_payload(body):
+    """The parsed JSON-RPC body, or None for invalid JSON, which the MCP library reports itself."""
     try:
-        json.loads(body)
+        return json.loads(body)
     except RecursionError:
-        return True
+        raise NestedTooDeeply() from None
     except ValueError:
-        return False  # the MCP library reports other invalid JSON itself
-    return False
+        return None
+
+
+def refuses_tool_call(caller, payload):
+    """Whether a tools/call in the body names a channel the bearer is not granted; a call whose channel cannot be
+    read is refused too, since the tools then read it some other way than this check."""
+    calls = payload if isinstance(payload, list) else [payload]
+    return any(not caller.permits(called_channel(call)) for call in calls
+               if isinstance(call, dict) and call.get('method') == 'tools/call')
+
+
+def called_channel(call):
+    params = call.get('params')
+    arguments = params.get('arguments') if isinstance(params, dict) else None
+    channel = arguments.get('channel') if isinstance(arguments, dict) else None
+    return channel if isinstance(channel, str) else None
 
 
 async def request_messages(receive):
@@ -203,8 +261,9 @@ def replayed(messages, receive):
     return receive_again
 
 
-class JsonNestingGuard:
-    """The MCP library answers only JSONDecodeError with 400, so a deeply nested body would end in its 500."""
+class McpRequestGuard:
+    """Checks a POST /mcp body before the MCP library reads it. The library answers only JSONDecodeError with 400,
+    so a deeply nested body would end in its 500; and a tool call names its channel only in the body."""
 
     def __init__(self, application):
         self.application = application
@@ -213,8 +272,12 @@ class JsonNestingGuard:
         if scope['type'] != 'http' or scope['method'] != 'POST' or scope['path'] != '/mcp':
             return await self.application(scope, receive, send)
         messages = await request_messages(receive)
-        if nested_too_deeply(b''.join(message.get('body', b'') for message in messages)):
+        try:
+            payload = mcp_payload(b''.join(message.get('body', b'') for message in messages))
+        except NestedTooDeeply:
             return await JSONResponse(NESTING_ERROR, status_code=400)(scope, receive, send)
+        if payload is not None and refuses_tool_call(scope[ACCESS_SCOPE], payload):
+            return await refused(access.NOT_GRANTED)(scope, receive, send)
         return await self.application(scope, replayed(messages, receive), send)
 
 
@@ -270,15 +333,30 @@ async def health(request):
         return JSONResponse({'error': 'Redis unavailable'}, status_code=503)
 
 
+def request_access(connection):
+    """The access CredentialAuth resolved for this HTTP request or WebSocket handshake."""
+    return connection.scope[ACCESS_SCOPE]
+
+
+def refused(error, status=403):
+    return JSONResponse({'error': str(error)}, status_code=status)
+
+
 async def messages(request):
     try:
+        require_channel(request_access(request), request.path_params['channel'])
         if request.method == 'POST':
             return JSONResponse(await publish(request.path_params['channel'], **await read_message(request)))
         query_parameters = request.query_params
-        return JSONResponse(await receive(request.path_params['channel'], query_parameters.get('cursor', READ_CURSOR),
-                                          int(query_parameters.get('timeout', READ_TIMEOUT)),
-                                          int(query_parameters.get('limit', MAX_READ_LIMIT)),
-                                          query_parameters.get('conversation_id')))
+        page = await receive(request.path_params['channel'], query_parameters.get('cursor', READ_CURSOR),
+                             int(query_parameters.get('timeout', READ_TIMEOUT)),
+                             int(query_parameters.get('limit', MAX_READ_LIMIT)),
+                             query_parameters.get('conversation_id'))
+        # A read can wait; a grant withdrawn meanwhile refuses what arrived.
+        require_channel(await request_access(request).current(), request.path_params['channel'])
+        return JSONResponse(page)
+    except AccessRefused as exc:
+        return refused(exc)
     except RequestTooLarge:
         return JSONResponse({'error': ERRORS[413]}, status_code=413)
     except (ValueError, TypeError, UnicodeError) as exc:
@@ -289,7 +367,10 @@ async def messages(request):
 
 async def cursor(request):
     try:
+        require_channel(request_access(request), request.path_params['channel'])
         return JSONResponse(await channel_cursor(request.path_params['channel']))
+    except AccessRefused as exc:
+        return refused(exc)
     except ValueError as exc:
         return JSONResponse({'error': str(exc)}, status_code=400)
     except RedisError as exc:
@@ -297,16 +378,86 @@ async def cursor(request):
 
 
 async def sessions(request):
+    caller = request_access(request)
     try:
         if request.method == 'POST':
-            return JSONResponse(await lease_session(**await read_session(request)))
-        return JSONResponse(await list_sessions())
+            return JSONResponse(await announce(caller, await read_session(request)))
+        return JSONResponse(await list_sessions(caller))
+    except SessionNotOwned as exc:
+        return refused(exc)
+    except SessionContended as exc:
+        return refused(exc, 409)
     except RequestTooLarge:
         return JSONResponse({'error': ERRORS[413]}, status_code=413)
     except (ValueError, TypeError, UnicodeError) as exc:
         return JSONResponse({'error': str(exc)}, status_code=400)
     except RedisError as exc:
         return JSONResponse({'error': report_storage_failure(exc)}, status_code=503)
+
+
+async def announce(caller, session):
+    """Store only topics on granted channels; the response names any others, which no member list will show."""
+    refused_topics = []
+    if session.get('topics') is not None:
+        session['topics'], refused_topics = access.announced_topics(caller, session['topics'])
+    record = await lease_session(**session, owner=caller.owner(), granted=caller.lease_grants())
+    return {**record, 'refused_topics': refused_topics}
+
+
+def administration(handler):
+    """A token administration route: the shared key only; its answers are never cached, since one carries a token."""
+    @functools.wraps(handler)
+    async def route(request):
+        try:
+            request_access(request).require_admin()
+            return JSONResponse(await handler(request), headers={'Cache-Control': 'no-store'})
+        except AccessRefused as exc:
+            return refused(exc)
+        except TokenConflict as exc:
+            return refused(exc, 409)
+        except RequestTooLarge:
+            return JSONResponse({'error': ERRORS[413]}, status_code=413)
+        except (ValueError, TypeError, UnicodeError) as exc:
+            return JSONResponse({'error': str(exc)}, status_code=400)
+        except RedisError as exc:
+            return JSONResponse({'error': report_storage_failure(exc)}, status_code=503)
+    return route
+
+
+@administration
+async def tokens(request):
+    """List tokens, or issue one with {"name": ..., "channels": [...]}."""
+    if request.method == 'GET':
+        return await access.list_tokens()
+    body = await read_json(request)
+    if not isinstance(body, dict) or set(body) != {'name', 'channels'}:
+        raise ValueError('Expected name and channels')
+    return await access.issue_token(body['name'], body['channels'])
+
+
+@administration
+async def session_owner(request):
+    """Release a session ID, for example one the shared key announced before its installation got a token."""
+    return await release_session(request.path_params['session_id'])
+
+
+@administration
+async def token(request):
+    """Change one token's grants with {"grant": [...]} or {"withdraw": [...]}, or revoke it with DELETE."""
+    name = request.path_params['name']
+    if request.method == 'DELETE':
+        return await access.revoke_token(name)
+    body = await read_json(request)
+    if not isinstance(body, dict) or set(body) not in ({'grant'}, {'withdraw'}):
+        raise ValueError('Expected grant or withdraw')
+    if 'grant' in body:
+        return await access.grant_channels(name, body['grant'])
+    return await access.withdraw_channels(name, body['withdraw'])
+
+
+async def granted(request):
+    """The channels this bearer may use when the request arrived; null for the shared key, which may use every one."""
+    return JSONResponse({'channels': request_access(request).channels()})
 
 
 async def subscribe(websocket):
@@ -332,9 +483,14 @@ async def follow_channel(websocket):
         channel = websocket.path_params['channel']
         cursor = websocket.query_params.get('cursor', READ_CURSOR)
         channel_key(channel)
+        caller = request_access(websocket)
+        require_channel(caller, channel)
         validate_cursor(cursor)
         while True:
             batch = await receive(channel, cursor, 30, conversation_id=websocket.query_params.get('conversation_id'))
+            # A subscription lasts; each batch goes out only while the bearer is still granted the channel.
+            caller = await caller.current()
+            require_channel(caller, channel)
             cursor = batch['cursor']
             for message in batch['messages']:
                 await websocket.send_json(message)
@@ -342,6 +498,8 @@ async def follow_channel(websocket):
                 await websocket.send_json({'type': 'heartbeat', 'cursor': cursor})
     except WebSocketDisconnect:
         pass
+    except AccessRefused as exc:
+        await end_subscription(websocket, str(exc), 1008)
     except RedisError as exc:
         await end_subscription(websocket, report_storage_failure(exc), 1011)
     except ValueError as exc:
@@ -362,7 +520,10 @@ inner = Starlette(routes=[Route('/status', health),
     Route('/help/reference', reference_page),
     Route('/channels/{channel}/messages', messages, methods=['GET', 'POST']),
     Route('/channels/{channel}/cursor', cursor), Route('/sessions', sessions, methods=['GET', 'POST']),
-    WebSocketRoute('/channels/{channel}/subscribe', subscribe), Mount('/', app=JsonNestingGuard(mcp_app))], lifespan=lifespan)
+    Route('/access', granted), Route('/admin/tokens', tokens, methods=['GET', 'POST']),
+    Route('/admin/tokens/{name}', token, methods=['POST', 'DELETE']),
+    Route('/admin/sessions/{session_id}/owner', session_owner, methods=['DELETE']),
+    WebSocketRoute('/channels/{channel}/subscribe', subscribe), Mount('/', app=McpRequestGuard(mcp_app))], lifespan=lifespan)
 
 
 def create_app():

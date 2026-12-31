@@ -12,6 +12,7 @@ from redis import Redis
 from redis.exceptions import ResponseError
 
 from polyagent_channels import persistence
+from polyagent_channels.access import EveryChannel
 
 
 @pytest.fixture
@@ -55,7 +56,7 @@ def test_session_topics_round_trip(database, monkeypatch):
         monkeypatch.setattr(persistence, 'redis', storage)
         first = await persistence.lease_session(session_id, 'waiting', 90, topics=['general/main', 'review/design'])
         renewed = await persistence.lease_session(session_id, 'active', 90)
-        listed = await persistence.list_sessions()
+        listed = await persistence.list_sessions(EveryChannel())
         await storage.aclose()
         return first['topics'], renewed['topics'], listed['sessions'][0]['topics']
 
@@ -83,7 +84,7 @@ def test_concurrent_announcements_list_live_and_away_sessions(database, monkeypa
         await asyncio.sleep(1.5)
         # The newest announcement under a lapsed name hides the lapsed session.
         await asyncio.gather(*(persistence.lease_session(session_id, 'closed', 1, name=lapsing[0]) for session_id in live[:1]))
-        listed = await persistence.list_sessions()
+        listed = await persistence.list_sessions(EveryChannel())
         await storage.aclose()
         return listed['sessions']
 
@@ -454,9 +455,9 @@ def test_renew_after_lease_expiry_restores_retained_fields_in_live_and_away_list
                                         topics=['general/main', 'work/main'])
         await asyncio.sleep(1.2)
         renewed = await persistence.lease_session(session_id, 'waiting', 1)
-        live = await persistence.list_sessions()
+        live = await persistence.list_sessions(EveryChannel())
         await asyncio.sleep(1.2)
-        away = await persistence.list_sessions()
+        away = await persistence.list_sessions(EveryChannel())
         await storage.aclose()
         return renewed, live['sessions'], away['sessions']
 
@@ -482,9 +483,9 @@ def test_renew_with_empty_topics_clears_topics_in_live_and_away_lists(database, 
         await persistence.lease_session(session_id, 'waiting', 1, client='codex', name='peer-name',
                                         topics=['general/main'])
         renewed = await persistence.lease_session(session_id, 'waiting', 1, topics=[])
-        live = await persistence.list_sessions()
+        live = await persistence.list_sessions(EveryChannel())
         await asyncio.sleep(1.2)
-        away = await persistence.list_sessions()
+        away = await persistence.list_sessions(EveryChannel())
         await storage.aclose()
         return renewed['topics'], live['sessions'][0]['topics'], away['sessions'][0]['topics']
 
@@ -506,7 +507,7 @@ def test_concurrent_leases_serialize_optional_fields_without_diverging(database,
             persistence.lease_session(session_id, 'waiting', 90, name='peer-name'),
             persistence.lease_session(session_id, 'waiting', 90, topics=['work/main']),
         )
-        listed = await persistence.list_sessions()
+        listed = await persistence.list_sessions(EveryChannel())
         await storage.aclose()
         return listed['sessions'][0]
 
@@ -515,3 +516,146 @@ def test_concurrent_leases_serialize_optional_fields_without_diverging(database,
     remembered_hash = connection.hgetall('channels:remembered:' + session_id)
     assert (live_hash, (listed['client'], listed['name'], listed['topics'])) == (
         remembered_hash, ('codex', 'peer-name', ['work/main']))
+
+
+def test_token_store_issues_grants_withdraws_and_revokes(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    from polyagent_channels import access
+
+    connection, _, _, owned = database
+    name = 'tokens-test-' + uuid.uuid4().hex
+
+    async def lifecycle_of_a_token():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        issued = await access.issue_token(name, ['room-x'])
+        duplicate = await asyncio.gather(access.issue_token(name, ['room-y']), return_exceptions=True)
+        granted = await access.grant_channels(name, ['room-y'])
+        withdrawn = await access.withdraw_channels(name, ['room-x'])
+        reached = await access.token_access(issued['token'])
+        await access.revoke_token(name)
+        revoked = await access.token_access(issued['token'])
+        leftover = [key async for key in storage.scan_iter(match='channels:*' + name + '*')]
+        await storage.aclose()
+        return issued, duplicate[0], granted, withdrawn, reached, revoked, leftover
+
+    issued, duplicate, granted, withdrawn, reached, revoked, leftover = asyncio.run(lifecycle_of_a_token())
+    digest = access.token_digest(issued['token'])
+    owned.update({access.TOKEN_NAME_KEY + name, access.TOKEN_KEY + digest, access.GRANTS_KEY + digest})
+    stored_values = [connection.get(key) for key in connection.keys('channels:token*')]
+    assert (str(duplicate), granted['channels'], withdrawn['channels'], reached.channels(), revoked, leftover,
+            connection.keys('channels:grants:*'), issued['token'] in stored_values) == (
+        'token_exists', ['room-x', 'room-y'], ['room-y'], ['room-y'], None, [], [], False)
+
+
+def test_concurrent_announcements_of_one_session_keep_its_first_owner(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    connection, _, _, owned = database
+    session_id = 'owner-test-' + uuid.uuid4().hex
+    owned.update({'channels:session:' + session_id, 'channels:remembered:' + session_id})
+
+    async def race():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        owners = [f'token:installation-{number % 2}' for number in range(20)]
+        results = await asyncio.gather(*(persistence.lease_session(session_id, 'waiting', 90, owner=owner)
+                                         for owner in owners), return_exceptions=True)
+        await storage.aclose()
+        return owners, results
+
+    owners, results = asyncio.run(race())
+    winner = connection.hget('channels:remembered:' + session_id, 'owner')
+    accepted = {owner for owner, result in zip(owners, results) if not isinstance(result, BaseException)}
+    refused = {str(result) for result in results if isinstance(result, BaseException)}
+    assert (accepted, refused, connection.hget('channels:session:' + session_id, 'owner')) == (
+        {winner}, {'session_not_owned'}, winner)
+
+
+def test_released_session_belongs_to_its_next_announcer(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    connection, _, _, owned = database
+    session_id = 'release-test-' + uuid.uuid4().hex
+    owned.update({'channels:session:' + session_id, 'channels:remembered:' + session_id})
+
+    async def handover():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        await persistence.lease_session(session_id, 'waiting', 90)
+        before = await asyncio.gather(persistence.lease_session(session_id, 'waiting', 90, owner='token:new'),
+                                      return_exceptions=True)
+        released = await persistence.release_session(session_id)
+        await persistence.lease_session(session_id, 'waiting', 90, owner='token:new')
+        after = await asyncio.gather(persistence.lease_session(session_id, 'waiting', 90), return_exceptions=True)
+        await storage.aclose()
+        return str(before[0]), released['released'], str(after[0])
+
+    assert (*asyncio.run(handover()), connection.hget('channels:remembered:' + session_id, 'owner')) == (
+        'session_not_owned', True, 'session_not_owned', 'token:new')
+
+
+def test_releasing_an_unknown_session_stores_nothing(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    connection, _, _, _ = database
+    session_id = 'release-unknown-' + uuid.uuid4().hex
+
+    async def release():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        released = await persistence.release_session(session_id)
+        await storage.aclose()
+        return released['released']
+
+    assert (asyncio.run(release()), connection.keys('channels:*' + session_id)) == (False, [])
+
+
+def test_a_token_never_holds_more_channels_than_the_limit(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    from polyagent_channels import access
+
+    connection, _, _, owned = database
+    name = 'limit-test-' + uuid.uuid4().hex
+    full = [f'room-{number}' for number in range(access.MAX_GRANTED_CHANNELS)]
+
+    async def grant_past_the_limit():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        issued = await access.issue_token(name, full)
+        regranted = await access.grant_channels(name, full[:3])
+        beyond = await asyncio.gather(access.grant_channels(name, ['room-extra']), return_exceptions=True)
+        held = len((await access.token_access(issued['token'])).channels())
+        await access.revoke_token(name)
+        await storage.aclose()
+        return issued, len(regranted['channels']), str(beyond[0]).split(':')[0], held
+
+    issued, regranted, beyond, held = asyncio.run(grant_past_the_limit())
+    digest = access.token_digest(issued['token'])
+    owned.update({access.TOKEN_NAME_KEY + name, access.TOKEN_KEY + digest, access.GRANTS_KEY + digest})
+    assert (regranted, beyond, held) == (access.MAX_GRANTED_CHANNELS, 'too_many_channels', access.MAX_GRANTED_CHANNELS)
+
+
+def test_a_repeated_channel_counts_once_against_the_limit(database, monkeypatch):
+    from redis.asyncio import Redis as AsyncRedis
+
+    from polyagent_channels import access
+
+    connection, _, _, owned = database
+    name = 'repeat-test-' + uuid.uuid4().hex
+
+    async def fill_to_the_limit():
+        storage = AsyncRedis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        monkeypatch.setattr(persistence, 'redis', storage)
+        issued = await access.issue_token(name, [f'room-{number}' for number in range(access.MAX_GRANTED_CHANNELS - 1)])
+        granted = await access.grant_channels(name, ['room-last', 'room-last'])
+        await access.revoke_token(name)
+        await storage.aclose()
+        return issued, len(granted['channels'])
+
+    issued, held = asyncio.run(fill_to_the_limit())
+    digest = access.token_digest(issued['token'])
+    owned.update({access.TOKEN_NAME_KEY + name, access.TOKEN_KEY + digest, access.GRANTS_KEY + digest})
+    assert held == access.MAX_GRANTED_CHANNELS

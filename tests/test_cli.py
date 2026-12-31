@@ -35,7 +35,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
-from helpers import open_exchange, record_delivery, remember_topic
+from helpers import open_exchange, ready_service, record_delivery, remember_topic
 from polyagent_channels import agy_config, claude_config, cli, exchange, identity, membership, setup, stdio_tools
 from polyagent_channels.cli import KNOWN_CLIENTS
 from polyagent_channels.client_config import apply_config
@@ -264,11 +264,11 @@ def test_status_without_session_probes_status_only(monkeypatch, capsys):
     calls = []
     def handler(request):
         calls.append((request.url.path, request.headers['Authorization']))
-        return httpx.Response(200, json={'status': 'ready'})
+        return ready_service(request)
     monkeypatch.setattr(cli.httpx, 'Client', lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
     selected = options('status')
     cli.client_status(selected, 'synthetic-key')
-    assert calls == [('/status', 'Bearer synthetic-key')] and json.loads(capsys.readouterr().out)['session'] == 'session_missing'
+    assert calls == [('/status', 'Bearer synthetic-key'), ('/access', 'Bearer synthetic-key')] and json.loads(capsys.readouterr().out)['session'] == 'session_missing'
 
 
 @pytest.mark.parametrize('failure,expected', [
@@ -641,6 +641,8 @@ def connection_client(tmp_path, monkeypatch, capsys):
             return sessions_answer(request)
         if request.url.path == '/status':
             return httpx.Response(200, json={'status': 'ready'})
+        if request.url.path == '/access':  # the shared key, which reaches every channel
+            return httpx.Response(200, json={'channels': None})
         if request.url.path.endswith('/cursor'):
             cursor = messages[-1]['id'] if messages else '0-0'
             while on_snapshot:  # each action races with one snapshot only
@@ -4005,3 +4007,114 @@ def test_failed_eviction_rollback_surfaces_rollback_error(connection_client, mon
     with pytest.raises(OSError, match='rollback denied') as caught:
         session.invoke('connect', 'work')
     assert (isinstance(caught.value.__context__, PermissionError), joined_snapshot(session.root)) == (True, before_joined)
+
+
+@pytest.mark.parametrize('status,body,code', [
+    (403, {'error': 'channel_not_granted'}, 'channel_not_granted'), (403, {'error': 'session_not_owned'}, 'session_not_owned'),
+    (403, {'error': 'admin_only'}, 'HTTP 403'), (401, {'error': 'unauthorized'}, 'unauthorized401')])
+def test_refused_request_reports_the_room_access_code_only(status, body, code):
+    assert cli.refusal_code(httpx.Response(status, json=body)) == code
+
+
+def test_channel_grants_are_read_once_per_pass_and_only_when_needed(monkeypatch):
+    reads = []
+    monkeypatch.setattr(cli, 'granted_channels', lambda options, key: reads.append(key) or ['room-x'])
+    grants = cli.ChannelGrants()
+    before = list(reads)
+    assert (before, grants.permits(None, 'synthetic-key', 'room-x'), grants.permits(None, 'synthetic-key', 'room-y'),
+            reads) == ([], True, False, ['synthetic-key'])
+
+
+@pytest.mark.parametrize('channels,deadline,reception', [
+    (['room-x'], 0, 'not_granted'), (None, 0, 'not_listening'), (['room-y'], 0, 'not_listening'),
+    (['room-y'], float('inf'), 'live')], ids=['ungranted', 'shared-key-lapsed', 'granted-lapsed', 'granted-live'])
+def test_status_names_a_topic_on_an_ungranted_channel_whatever_its_deadline(channels, deadline, reception):
+    assert cli.topic_reception({'channel': 'room-y', 'deadline': deadline}, channels) == reception
+
+
+def granted_only(monkeypatch, *channels):
+    monkeypatch.setattr(cli, 'granted_channels', lambda options, key: list(channels))
+
+
+def test_receiver_polls_only_the_topics_still_granted(connection_client, monkeypatch):
+    session = connection_client
+    session.invoke('connect', 'review')
+    selected = member_options(session, 'other-session', 'watch')
+    cli.join_default_topic(selected, 'synthetic-connection-key')
+    granted_only(monkeypatch, 'review')
+    watcher = AsyncMock(return_value=[])
+    monkeypatch.setattr(exchange, 'watch_topics', watcher)
+    cli.watch_once(selected, 'synthetic-connection-key')
+    assert [exchange.saved_state(path)['channel'] for path in watcher.await_args.args[1]] == ['review']
+
+
+def test_receiver_whose_every_topic_lost_its_grant_ends_recorded_and_closed(connection_client, monkeypatch):
+    session = connection_client
+    selected = member_options(session, 'other-session', 'watch')
+    cli.join_default_topic(selected, 'synthetic-connection-key')
+    granted_only(monkeypatch)
+    watcher = AsyncMock(return_value=[])
+    monkeypatch.setattr(exchange, 'watch_topics', watcher)
+    outcome = cli.watch_once(selected, 'synthetic-connection-key')
+    assert (outcome, watcher.await_count, cli.last_callback(selected)['state'],
+            [(row['session_id'], row['state']) for row in session.presence][-1]) == (
+        ([], False), 0, 'not_granted', ('other-session', 'closed'))
+
+
+def test_receiver_refused_a_grant_mid_poll_reads_the_grants_again_without_an_outage(connection_client, monkeypatch):
+    selected = member_options(connection_client, 'other-session', 'watch')
+    refusal = httpx.Response(403, json={'error': 'channel_not_granted'}, request=httpx.Request('GET', 'http://synthetic'))
+    def refused(options, key):
+        raise httpx.HTTPStatusError('refused', request=refusal.request, response=refusal)
+    monkeypatch.setattr(cli, 'watch_once', refused)
+    monkeypatch.setattr(cli.time, 'sleep', lambda seconds: pytest.fail('a refused grant is not an outage to wait out'))
+    result = cli.watch_cycle(selected, cli.ReceiverTopics(cli.ContinuingStart()), cli.ReceiverOutages())
+    assert (result, (cli.last_callback(selected) or {}).get('outage')) == (None, None)
+
+
+def test_open_on_an_ungranted_channel_is_refused_before_any_topic_is_saved(connection_client, monkeypatch):
+    granted_only(monkeypatch, 'general')
+    with pytest.raises(ValueError, match='^channel_not_granted$'):
+        connection_client.invoke('open', 'review', '--cursor', '0-0')
+    assert exchange.owned_state(connection_client.directory, 'native-self', {'channel': 'review', 'conversation_id': 'main'}) is None
+
+
+def test_receiver_keeps_running_for_a_topic_joined_while_it_was_leaving(connection_client, monkeypatch):
+    session = connection_client
+    selected = member_options(session, 'other-session', 'watch')
+    cli.join_default_topic(selected, 'synthetic-connection-key')
+    granted_only(monkeypatch)
+    original = cli.ensure_session_directory
+    def joined_meanwhile(options):
+        open_exchange(options.state_dir, options.session_id,
+                      exchange.new_state(options.session_id, {'channel': 'review', 'conversation_id': 'main', 'cursor': '0-0'}, 600))
+        monkeypatch.setattr(cli, 'ensure_session_directory', original)
+        return original(options)
+    monkeypatch.setattr(cli, 'ensure_session_directory', joined_meanwhile)
+    outcome = cli.watch_once(selected, 'synthetic-connection-key')
+    assert (outcome, [row for row in session.presence if row['state'] == 'closed'],
+            (cli.last_callback(selected) or {}).get('state')) == (([], True), [], None)
+
+
+@pytest.mark.parametrize('answer', [[], {'channels': 'room-x'}, {'channels': [7]}, {'other': None}],
+                         ids=['list', 'string', 'non-identifier', 'missing'])
+def test_grants_from_a_server_that_is_not_the_service_are_invalid(answer):
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=answer)))
+    with pytest.raises(ValueError, match='^status_invalid$'):
+        cli.read_grants(client, SimpleNamespace(url='http://synthetic'), 'synthetic-key')
+
+
+def test_a_topic_closed_during_a_cycle_is_not_reported_as_ungranted(connection_client, monkeypatch):
+    session = connection_client
+    selected = member_options(session, 'other-session', 'watch')
+    cli.join_default_topic(selected, 'synthetic-connection-key')
+    monkeypatch.setattr(cli, 'granted_channels', lambda options, key: pytest.fail('a closed topic needs no grants'))
+    listed = cli.live_topic_paths
+    def closed_after_listing(options):
+        paths = listed(options)
+        monkeypatch.setattr(exchange, 'saved_state', lambda path: None)  # a close removes the file meanwhile
+        return paths
+    monkeypatch.setattr(cli, 'live_topic_paths', closed_after_listing)
+    outcome = cli.watch_once(selected, 'synthetic-connection-key')
+    assert (outcome, (cli.last_callback(selected) or {}).get('state'),
+            [row for row in session.presence if row['state'] == 'closed']) == (([], True), None, [])

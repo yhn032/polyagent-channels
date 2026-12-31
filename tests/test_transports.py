@@ -14,7 +14,8 @@ import pytest
 from redis.exceptions import RedisError
 from starlette.websockets import WebSocketDisconnect
 
-from polyagent_channels.auth import CredentialAuth
+from polyagent_channels.access import EveryChannel
+from polyagent_channels.auth import ACCESS_SCOPE, CredentialAuth
 
 
 @pytest.mark.parametrize('authorization', [None, 'Bearer wrong'])
@@ -180,7 +181,8 @@ def test_websocket_failure_after_subscriber_left_ends_quietly(server_module, sto
         if pending:
             return pending.pop()
         await anyio.sleep_forever()  # a vanished subscriber sends no close
-    scope = {'type': 'websocket', 'path': '/channels/general/subscribe', 'root_path': '', 'query_string': query, 'headers': []}
+    scope = {'type': 'websocket', 'path': '/channels/general/subscribe', 'root_path': '', 'query_string': query, 'headers': [],
+             ACCESS_SCOPE: EveryChannel()}
     assert asyncio.run(server_module.inner(scope, receive, send)) is None
 
 

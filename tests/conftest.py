@@ -1,6 +1,6 @@
 import importlib
 import os
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -29,9 +29,22 @@ def storage(monkeypatch):
     connection = AsyncMock()
     connection.eval.return_value = ['ok', '1-0']
     connection.xread.return_value = []
+    connection.get.return_value = None  # no installation token is issued
     connection.xrange.return_value = [('0-1', {'conversation_id': 'main'})]
     monkeypatch.setattr(persistence, 'redis', connection)
     return connection
+
+
+@pytest.fixture
+def session_storage(storage):
+    storage.time.return_value = (1700, 123000)
+    transaction = MagicMock()
+    transaction.__aenter__.return_value = transaction
+    transaction.execute = AsyncMock()
+    transaction.watch = AsyncMock()
+    transaction.hmget = AsyncMock(return_value=[None, None, None])
+    storage.pipeline = MagicMock(return_value=transaction)
+    return storage, transaction
 
 
 @pytest.fixture

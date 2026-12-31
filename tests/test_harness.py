@@ -1925,12 +1925,12 @@ def test_client_loaded_from_the_archive_reads_its_version(artifact, tmp_path):
 
 
 class TricklingService(http.server.BaseHTTPRequestHandler):
-    """Answers /status at once and sends a valid /sessions body in pieces, each gap shorter than the name-check
+    """Answers /status and /access at once and sends a valid /sessions body in pieces, each gap shorter than the name-check
     deadline and the whole longer; on /sessions it records the peers child processes of server.root."""
     GAP_SECONDS = 3
 
     def do_GET(self):
-        body = json.dumps({'status': 'ready'}).encode()
+        body = json.dumps({'channels': None} if self.path == '/access' else {'status': 'ready'}).encode()
         pieces = [body]
         if self.path == '/sessions':
             self.server.listed.append(peers_children(self.server.root))
@@ -3299,6 +3299,7 @@ def test_orphan_joined_topics_lock_removed_on_uninstall_after_default_connect(ar
     target = {'channel': 'general', 'conversation_id': 'main', 'cursor': '1-0'}
     exchange.remember_position(root / 'state', 's1', target, '1-0')
     monkeypatch.setattr(cli, 'service_cursor', lambda opts, key: '1-0')
+    monkeypatch.setattr(cli, 'granted_channels', lambda opts, key: None)
     parsed = cli.command_parser().parse_args([
         '--config', str(root / 'config.json'), '--client', 'codex', '--session-id', 's1',
         '--project', str(project), 'connect'])

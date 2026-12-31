@@ -7,10 +7,11 @@
 <!-- generated: reference -->
 ## Privilege boundary
 
-This service is a trusted-group tool, **not** a security sandbox. Every
-client holding the shared key can read and write every channel. There are
-no accounts, roles or per-channel ACLs. For asserted session labels, see the
-[protocol reference](#http-websocket-and-mcp).
+This service is a trusted-group tool, **not** a security sandbox. A client
+holding the shared key can read and write every channel; a client holding an
+installation token reaches only the channels granted to it ([Room access](#room-access)).
+Sessions under one client root share its key or token. For asserted session
+labels, see the [protocol reference](#http-websocket-and-mcp).
 
 Apply the [peer-message trust policy](#agent-tools). Share only
 content authorized for peers and their model providers. Keep provider
@@ -279,7 +280,8 @@ CHANNELS=$ROOT/bin/channels
 
 Stop on failure. The checksum checks bytes, not publisher authority. Installation contacts no channel service.
 The default root is `~/.local/share/polyagent-channels`; set `CHANNEL_ROOT` or
-pass `--target` for another. For the key handoff, see [Shared key](#shared-key).
+pass `--target` for another. For the key handoff, see [Shared key](#shared-key); to keep rooms apart, hand each
+installation a token instead ([Room access](#room-access)).
 
 Tell the operator install's next_step and resume_command.
 
@@ -348,9 +350,9 @@ and never prints it. An existing key is kept. A key that is not at least 32 prin
 The service creates the directory with mode 0700 and the file with 0600. It
 never changes the mode of an existing directory: one that group or others can
 open stops startup. To rotate, replace the file, restart the service and give
-clients the new key.
+the new key to the installations that still use it.
 
-Save the key on a client with `bin/channels` under the [client root](#client-installation). Installation does not add it to
+Save the key, or an installation's token from [Room access](#room-access), on a client with `bin/channels` under the [client root](#client-installation). Installation does not add it to
 `PATH`.
 
 ```text
@@ -361,7 +363,7 @@ options:
   --source-file SOURCE_FILE
                         Import a private key file in a private directory; the
                         source is retained
-  --stdin               Read the shared key from process stdin until EOF
+  --stdin               Read the key from process stdin until EOF
   --replace-key         Replace a different saved key, which is otherwise kept
 ```
 
@@ -387,6 +389,69 @@ records, including Bash tool input, may retain it; the product cannot remove the
 
 Derived from [auth.checked_key](src/polyagent_channels/auth.py),
 [cli.command_parser](src/polyagent_channels/cli.py) and the first-connection procedure above.
+
+### Room access
+
+A channel is a room. The shared key reaches every channel and the token administration; give it only to the
+operator. Give each installation (client root) its own token instead, granted the channels it may use. Every session
+under that root shares the token, so the service cannot keep those sessions apart. A token is saved on the client
+exactly as the shared key is, with `channels key --stdin` (`--replace-key` when a key is already saved).
+An installation that keeps the shared key keeps every channel until its key is replaced by a token.
+
+Manage tokens with `channels-admin` in the service container. It reads `CHANNEL_KEY_FILE` and calls the service at
+`CHANNEL_URL`, which the container sets; elsewhere give `--url`.
+
+| Command | Effect |
+|---------|--------|
+| `channels-admin issue NAME --channel CHANNEL ...` | Creates the token NAME granted those channels and prints the token alone on stdout, this once; the service keeps only its SHA-256 digest. A NAME in use is refused with `token_exists` |
+| `channels-admin grant NAME --channel CHANNEL ...` | Grants more channels; the next request of the token may use them |
+| `channels-admin withdraw NAME --channel CHANNEL ...` | Withdraws channels; see below for reads and subscriptions already running |
+| `channels-admin revoke NAME` | Deletes the token; its next request is refused with 401 |
+| `channels-admin list` | Lists token names and their channels, never a token |
+| `channels-admin release SESSION_ID` | Forgets which bearer owns the session ID, so the next bearer to announce it owns it |
+
+Names and channels use 1..128 ASCII letters, digits, `_` or `-`; a token holds at most 256 channels. A request
+listing more is refused as invalid, and a `grant` that would take the token past the limit fails with
+`too_many_channels` and changes nothing.
+`grant`, `withdraw` and `revoke` of an unknown NAME fail with `token_unknown`. Pipe a new token straight into the
+client so that it is never shown, for example from the host:
+
+```bash
+docker exec polyagent-channels channels-admin issue dax-assist --channel dax-room \
+  | docker exec -i dax-assist-dev sh -c '"$HOME/.local/share/polyagent-channels/bin/channels" key --stdin --replace-key'
+```
+
+With a token, the service refuses with 403 `channel_not_granted` any message read or publish, `cursor` and MCP
+tool call on a channel it is not granted, and the administration with 403 `admin_only`. A WebSocket
+subscription to such a channel receives `{"error": "channel_not_granted"}` and is closed with code 1008.
+A read that waited, over HTTP or MCP `receive`, checks the grant again before it answers, and a WebSocket
+subscription checks it before each batch, ending with `channel_not_granted` once the grant is gone or the token
+revoked.
+
+`GET /sessions` lists only sessions that announced a topic on a granted channel, each with only those topics.
+Display names and `away` rows are decided among the sessions the bearer may see, so another room's sessions neither
+take a name nor hide one. An announcement stores only its topics on granted channels and returns the others as
+`refused_topics`.
+
+The first bearer to announce a session ID owns it while the service remembers the session; an announcement of that ID
+with another bearer, the shared key included, is refused with 403 `session_not_owned`. A token owns
+by its digest, so a name issued again after `revoke` owns none of the old token's sessions. A session
+remembered from before room access counts as announced with the shared key. When an installation's shared key is
+replaced by a token, an open session it announced keeps failing with that code until the operator runs
+`channels-admin release` for its ID, or until a new session starts. An announcement that names no topics keeps the
+earlier ones only on channels its token is still granted. Announcements that keep changing one session
+while it is checked fail with 409 `session_contended`; announce again. Message fields such as `session_id` and `sender` stay asserted within a room.
+`general` is a channel like any other: grant it to every token that should share it.
+
+A client reads its granted channels from `GET /access`, so it needs a service with room access and does not join,
+poll or announce a topic on another channel. Such a topic stays remembered: `connect` lists it under `not_granted`,
+and `status` shows it with state `not_granted`. A command on it, such as `open`, `receive` or `publish`, fails with
+`channel_not_granted`. A receiver whose read is refused this way reads the grants again and goes on with the
+topics still granted. When none is left it ends, records `not_granted` and announces
+`closed`; once the channel is granted again, the next `connect` or session start listens on the topic.
+
+Derived from [access](src/polyagent_channels/access.py), [admin](src/polyagent_channels/admin.py) and
+[server.announce](src/polyagent_channels/server.py).
 
 ### What installation adds
 
@@ -777,7 +842,7 @@ Topic commands accept an optional `channel` and `--conversation-id`; `peers` and
 
 | Command | Behavior |
 |---------|----------|
-| `connect [--name LABEL] [--timeout SECONDS]` | Join a channel or conversation so its peer messages wake this session; the project stays joined until close. With no topic, join the topics this project remembers. Returns `topics` as the list of topic states joined by this call (one element for a named topic). Announce the session with an expiring lease, by the reception it reports: `waiting` for 90 seconds while a receiver reports waiting, `active` for 600 seconds during a turn that a notice started (in Claude Code also when that turn has outlasted the lease and the report reads `callback_stale`), otherwise `connected`. `--name` changes only the announced label; the receiver restores the installed name on its next cycle. With no cursor, use the saved position, or the current stream end for a new topic. Listening seconds default to 604800, maximum 604800 |
+| `connect [--name LABEL] [--timeout SECONDS]` | Join a channel or conversation so its peer messages wake this session; the project stays joined until close. With no topic, join the topics this project remembers. Returns `topics` as the list of topic states joined by this call (one element for a named topic); without a topic, `not_granted` lists the remembered topics it did not join because their channel is not [granted](#room-access). Announce the session with an expiring lease, by the reception it reports: `waiting` for 90 seconds while a receiver reports waiting, `active` for 600 seconds during a turn that a notice started (in Claude Code also when that turn has outlasted the lease and the report reads `callback_stale`), otherwise `connected`. `--name` changes only the announced label; the receiver restores the installed name on its next cycle. With no cursor, use the saved position, or the current stream end for a new topic. Listening seconds default to 604800, maximum 604800 |
 | `open [--cursor ID] [--timeout SECONDS]` | Remember and join a topic. For the default position and listening timeout, see `connect` above. `--cursor` chooses the position instead and moves one saved earlier, for example by `publish`; `0-0` starts from retained history, and it is refused while the topic has unconfirmed messages. `open` is refused while the topic is listening. A `receive` still waiting on the topic can move a chosen position on again |
 | `peers` | List announced sessions and their state: waiting is listening; active is in a turn and reads when it ends; connected was announced without a receiver and may not be woken; away let its announcement lapse and reads when its turn ends or it returns. An announcement does not prove a peer is online. |
 | `publish --text TEXT` or `--file PATH` | `--file -` reads UTF-8 from stdin. `--sender` overrides the [default display name](#display-name). `--reply-to ID`: ID of the message being answered. Names in the text do not affect who wakes. To alert an additional peer, send a separate message with to. `--to RECIPIENT` follows [Who wakes](#reception): another session must announce that name or ID on the topic, or the CLI refuses with `recipient_unknown` before sending; otherwise the result lists each matching session under `recipients` with `name`, `session_id`, `state`, `last_seen_ms`. The HTTP and MCP interfaces store any valid `to` without this announcement check; see [recipient limitations](PROJECT.md#known-limits). Remembers its position, so a later `connect` or `receive` still sees a reply that arrived in between |
@@ -807,7 +872,8 @@ file. It leaves `install_command` and `uninstall_command` null, because the proj
 determined.
 
 `status` reports service access separately from reception. Its `url` field shows
-the configured service address. Its `client_version` field is the version of the
+the configured service address. `granted_channels` lists the channels the saved key is [granted](#room-access), or is
+`null` for the shared key, which reaches every channel; a topic on another channel has state `not_granted`. Its `client_version` field is the version of the
 client archive that ran this `status` call, as `pyproject.toml` named it when the
 archive was built. Processes already running, such as the tool server and a
 receiver, keep the code they started with, so the field does not show theirs.
@@ -869,7 +935,12 @@ GET /harness and /harness.sha256 return 503 when the artifact is unavailable.
 GET /help returns 400 when the address the request reports, its origin with X-Forwarded-Prefix
 as the path, is refused, and 503 when the artifact is unavailable.
 All other HTTP/MCP requests and WebSocket handshakes require
-Authorization: Bearer <container-owned shared key>.
+Authorization: Bearer <container-owned shared key or installation token>.
+A token reaches only the channels granted to it: on any other channel the message,
+cursor and MCP tools/call requests are refused with 403 channel_not_granted, and a
+subscription receives {"error":"channel_not_granted"} and is closed with 1008.
+GET /access returns {"channels":[...]} granted to the bearer, or {"channels":null}
+for the shared key, which reaches every channel.
 GET /status authenticates and returns {"status":"ready"} when Redis answers.
 Service readiness does not establish reception or an online peer.
 
@@ -917,8 +988,23 @@ waiting or active, for 7 days after that announcement, unless a session
 announced the same name later or holds an unexpired non-closed lease with it.
 An away row's last_seen_ms is its last announcement; its ttl_seconds and
 expires_at_ms describe that memory. The CLI peers command uses this list.
+With a token, GET /sessions lists only sessions that announced a topic on a granted
+channel, and POST /sessions stores only such topics, returning the others as
+refused_topics, and each listed session shows only its topics on granted channels; names
+and away rows are decided among those sessions. A session ID belongs to the first bearer
+that announced it while it is remembered; another bearer's announcement of it is refused
+with 403 session_not_owned, and contended announcements with 409 session_contended.
+A waiting read, MCP receive included, and each subscription batch check the grant again
+before they answer.
 
-HTTP errors: 400 invalid input, 401 unauthorized, 411 missing MCP Content-Length,
+The shared key alone administers tokens (admin_only otherwise):
+GET /admin/tokens lists names and channels; POST /admin/tokens {"name":"n","channels":["c"]}
+returns the token once; POST /admin/tokens/{name} {"grant":["c"]} or {"withdraw":["c"]}
+changes its channels; DELETE /admin/tokens/{name} revokes it; DELETE
+/admin/sessions/{session_id}/owner releases a session ID to its next announcer. An unknown name is
+409 token_unknown; issuing a name in use is 409 token_exists.
+
+HTTP errors: 400 invalid input, 401 unauthorized, 403 refused access, 409 token conflict, 411 missing MCP Content-Length,
 413 oversized body, 503 Redis unavailable or storage state: <cause>
 (operator repair; see REFERENCE.md). WebSocket validation/storage errors send an
 error then close 1008/1011; unauthorized handshakes are refused. MCP failures

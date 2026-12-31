@@ -64,7 +64,7 @@ def test_empty_key_fails_startup(monkeypatch, tmp_path):
 @pytest.mark.parametrize('authorizations', [[], [b'Bearer wrong'],
                                           [b'Bearer shared', b'Bearer shared'],
                                           [b'Bearer wrong', b'Bearer shared']])
-def test_protected_transports_reject_missing_wrong_or_duplicate_bearer(scope_type, authorizations):
+def test_protected_transports_reject_missing_wrong_or_duplicate_bearer(storage, scope_type, authorizations):
     import asyncio
     from unittest.mock import AsyncMock
 

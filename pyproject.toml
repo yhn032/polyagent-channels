@@ -14,6 +14,7 @@ dynamic = ["dependencies"]
 
 [project.scripts]
 channels = "polyagent_channels.cli:main"
+channels-admin = "polyagent_channels.admin:main"
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

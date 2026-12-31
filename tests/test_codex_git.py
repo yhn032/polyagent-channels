@@ -19,6 +19,7 @@ import zipfile
 import httpx
 import pytest
 
+from helpers import ready_service
 from polyagent_channels.cli import client_status
 from polyagent_channels.codex_config import (CODEX_ENV_VARS, CODEX_SETTING, MAX_OWNERSHIP_PROBES, codex_block, filtered_block,
                                              has_registration)
@@ -391,7 +392,7 @@ def test_smudge_leaves_configs_the_installer_cannot_register(artifact, tmp_path,
     git(project, 'switch', '--detach', initial)
     setup(artifact, project, root)
     git(project, 'switch', '--detach', latest)
-    service = httpx.MockTransport(lambda request: httpx.Response(200, json={'status': 'ready'}))
+    service = httpx.MockTransport(ready_service)
     client = httpx.Client(transport=service)
     monkeypatch.setattr(httpx, 'Client', lambda **kwargs: client)
     client_status(SimpleNamespace(client='codex', config=root / 'config.json', project=project,

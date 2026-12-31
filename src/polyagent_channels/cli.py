@@ -32,7 +32,7 @@ from polyagent_channels import agy_config, codex_listen, exchange, identity, mem
 from polyagent_channels.client_config import (CLIENT_PROCESS_VARIABLES, SESSION_RESTART, SESSION_VARIABLES,
                                               ConfigError, ConfigMissing, apply_config,
                                               installation_root as config_root, read_config)
-from polyagent_channels.state_cleanup import is_finite_time
+from polyagent_channels.state_cleanup import NOT_GRANTED_STATE, is_finite_time
 from polyagent_channels.stdio_tools import (ACK_GUIDANCE, CLOSE_DESCRIPTION, CONFIRMATION_RULE, CONNECT_DESCRIPTION,
                                           FOLLOW_UP_GUIDANCE, HISTORY_DESCRIPTION, PEER_TRUST, PEERS_DESCRIPTION,
                                           RECEIVE_ON_WAKE, RECIPIENT_RECOVERY, REPLY_GUIDANCE, STATUS_DESCRIPTION,
@@ -59,6 +59,7 @@ SECONDS_PER_MINUTE = 60
 RECEIVER_WAKE_EXIT = 2
 RECEIVER_FAILURE_NOTICE = 'channel receiver failed: check key, state and service'
 RECEIVER_CYCLE_ERRORS = (httpx.HTTPError, ValueError, OSError)
+ACCESS_REFUSALS = (identity.CHANNEL_NOT_GRANTED, identity.SESSION_NOT_OWNED)
 TERMINAL_CONTROL_CATEGORIES = ('Cc', 'Cf')
 OUTAGE_NOTICE = ('Polyagent Channels adapter notice (fixed text, not written by a person or a peer): this session '
                  'has not been listening to the channel for {minutes} minutes: {cause}. The background receiver keeps '
@@ -204,10 +205,10 @@ def command_parser():
 
 
 def add_connection_commands(commands):
-    key = commands.add_parser('key', help='Save the shared key from stdin, a protected file or hidden prompt')
+    key = commands.add_parser('key', help='Save the shared key or an installation token from stdin, a protected file or hidden prompt')
     key_source = key.add_mutually_exclusive_group()
     key_source.add_argument('--source-file', help='Import a private key file in a private directory; the source is retained')
-    key_source.add_argument('--stdin', action='store_true', help='Read the shared key from process stdin until EOF')
+    key_source.add_argument('--stdin', action='store_true', help='Read the key from process stdin until EOF')
     key.add_argument('--replace-key', action='store_true', help='Replace a different saved key, which is otherwise kept')
     connection = commands.add_parser('connect', help=CONNECT_DESCRIPTION)
     connection.add_argument('channel', nargs='?')
@@ -351,7 +352,62 @@ def require_recipient(options, client, headers):
 
 
 def service_error(response):
-    return ValueError('unauthorized401' if response.status_code == 401 else f'HTTP {response.status_code}')
+    return ValueError(refusal_code(response))
+
+
+def refusal_code(response):
+    """The client's error code for a refused request: the service's own code for a refused grant or session."""
+    if response.status_code == 401:
+        return 'unauthorized401'
+    if response.status_code == 403:
+        code = refused_code(response)
+        if code in ACCESS_REFUSALS:
+            return code
+    return f'HTTP {response.status_code}'
+
+
+def refused_code(response):
+    """The error code a refusal names, or None for a body that is not the service's JSON error object."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get('error') if isinstance(body, dict) else None
+
+
+def granted_channels(options, key):
+    with http_client(timeout=10) as client:
+        return read_grants(client, options, key)
+
+
+def read_grants(client, options, key):
+    """The channels the service grants this installation's key, or None when the key reaches every channel."""
+    response = client.get(options.url.rstrip('/') + '/access', headers={'Authorization': 'Bearer ' + key})
+    response.raise_for_status()
+    answer = response.json()
+    if not isinstance(answer, dict) or 'channels' not in answer:
+        raise ValueError('status_invalid')
+    channels = answer['channels']
+    if channels is not None and not (isinstance(channels, list)
+                                     and all(identity.is_identifier(channel) for channel in channels)):
+        raise ValueError('status_invalid')
+    return channels
+
+
+UNREAD = object()
+
+
+class ChannelGrants:
+    """The granted channels of one pass over topics, read from the service once and only when a topic needs them;
+    None reads as every channel."""
+
+    def __init__(self):
+        self._channels = UNREAD
+
+    def permits(self, options, key, channel):
+        if self._channels is UNREAD:
+            self._channels = granted_channels(options, key)
+        return self._channels is None or channel in self._channels
 
 
 def fetch_page(client, query):
@@ -742,7 +798,7 @@ def topic_options(options, label):
 
 def connect_topics(options, key):
     if options.channel is None and options.conversation_id is None:
-        return {'topics': join_remembered_topics(options, key)}
+        return join_remembered_topics(options, key)
     topic = topic_of(options)
     label = identity.topic_label(topic['channel'], topic['conversation_id'])
     selected = topic_options(options, label)
@@ -793,7 +849,12 @@ def save_reused_topic(options, state, owner, label):
 
 
 def join_remembered_topics(options, key):
-    return [ensure_topic(selected, key) for selected in remembered_topic_options(options)]
+    """Join the remembered topics on granted channels and name the others, which stay remembered."""
+    grants = ChannelGrants()
+    selected = remembered_topic_options(options)
+    granted = [topic for topic in selected if grants.permits(options, key, topic_of(topic)['channel'])]
+    refused = [identity.topic_label(**topic_of(topic)) for topic in selected if topic not in granted]
+    return {'topics': [ensure_topic(topic, key) for topic in granted], 'not_granted': refused}
 
 
 def remembered_topic_options(options):
@@ -810,11 +871,19 @@ def cycle_key(options, key):
     return read_secret(options.key_file)
 
 
+def open_topics(paths):
+    """The topics at PATHS with their state, without those closed since they were listed."""
+    return [(path, state) for path, state in ((path, exchange.saved_state(path)) for path in paths) if state is not None]
+
+
 def join_missing_topics(options, key):
+    """Join remembered topics this session has no state for, on granted channels; the grants are read only when a
+    topic needs joining."""
+    grants = ChannelGrants()
     labels = confirmed_remembered_topics(options)
     close_left_topics(options, labels)
     for label in labels or []:
-        key = join_missing_topic(topic_options(options, label), key)
+        key = join_missing_topic(topic_options(options, label), key, grants)
     return key
 
 
@@ -831,10 +900,12 @@ def close_left_topic(options, path):
         exchange.close_unremembered_topic(path, remembered_topics(options))
 
 
-def join_missing_topic(options, key):
-    if exchange.owned_state(options.state_dir, options.session_id, topic_of(options)) is None:
+def join_missing_topic(options, key, grants):
+    target = topic_of(options)
+    if exchange.owned_state(options.state_dir, options.session_id, target) is None:
         key = cycle_key(options, key)
-        join_receiver_topic(options, key)
+        if grants.permits(options, key, target['channel']):
+            join_receiver_topic(options, key)
     return key
 
 
@@ -1490,8 +1561,10 @@ OUTAGE_NOTIFIERS = {'claude': tell_claude_outage, 'codex': queue_outage, 'agy': 
 
 
 def join_default_topic(options, key):
+    grants = ChannelGrants()
     for selected in remembered_topic_options(options):
-        join_receiver_topic(selected, key)
+        if grants.permits(options, key, topic_of(selected)['channel']):
+            join_receiver_topic(selected, key)
 
 
 def renew_live_topics(options):
@@ -1502,16 +1575,41 @@ def renew_live_topics(options):
 
 
 def watch_once(options, key):
+    """A topic on a channel the key is not granted is not polled: status reports it, and the others go on."""
     key = join_missing_topics(options, key)
-    live, _ = live_topic_paths(options)
-    if not live:
-        live = confirmed_live_or_idle(options)
-    if not live:
+    paths, _ = live_topic_paths(options)
+    if not paths:
+        paths = confirmed_live_or_idle(options)
+    if not paths:
         return [], False
+    topics = open_topics(paths)
+    if not topics:
+        # Closed since it was listed: the next cycle ends idle, as for a topic that closed before.
+        return [], True
     key = cycle_key(options, key)
+    grants = ChannelGrants()
+    live = [path for path, state in topics if grants.permits(options, key, state['channel'])]
+    if not live:
+        return [], not left_ungranted_topics(options, paths)
     announce_presence(options, key, presence_payload(options, 'waiting', LIVE_LEASE_SECONDS))
     record_hook(options, waiting_hook_state(options))
     return asyncio.run(poll_live_topics(options, key, live)), True
+
+
+def left_ungranted_topics(options, refused):
+    """Every live topic lost its grant: the receiver ends, recorded as such and announced closed, so the session
+    neither looks like it is waiting nor stays listed in a room it cannot read. It ends inside the session lock,
+    as an idle exit does, so a connect that joined a topic meanwhile keeps this receiver for the next cycle, and one
+    that comes later finds the slot free and announces after this closed announcement."""
+    folder = ensure_session_directory(options)
+    with exchange.locked_state(folder / 'exchange.json'):
+        live, _ = live_topic_paths(options)
+        if set(live) - set(refused):
+            return False
+        write_record(options, {'state': NOT_GRANTED_STATE})
+        announce_closed(options)
+        release_receiver_slot(options)
+        return True
 
 
 def confirmed_live_or_idle(options):
@@ -1598,10 +1696,17 @@ def watch_cycle(options, topics, outages):
             return 0
         outages.resolved(options)
     except RECEIVER_CYCLE_ERRORS as failure:
+        if refused_grant(failure):
+            # The next cycle reads the grants again and polls only the topics still granted.
+            return None
         return outages.recover(options, failure)
     if hand_off_notices(options, key, notices):
         return RECEIVER_WAKE_EXIT
     return None
+
+
+def refused_grant(failure):
+    return isinstance(failure, httpx.HTTPStatusError) and refusal_code(failure.response) == identity.CHANNEL_NOT_GRANTED
 
 
 class ReceiverTopics:
@@ -1913,6 +2018,8 @@ async def run_exchange(options, key):
         state = exchange.ack_exchange(options.state_dir, options.session_id, target, options.message_id)
         print(json.dumps({'type': 'confirmed', **target, 'message_id': options.message_id, 'pending': state['pending']}))
         return 0
+    if options.command == 'open':
+        require_granted(options, key, target['channel'])
     async with exchange_client(options, key) as client:
         if options.command == 'wait':
             result = await exchange.wait_for_peer(client, target, options.timeout)
@@ -1933,6 +2040,11 @@ async def run_exchange(options, key):
     if options.command == 'open':
         return open_exchange_command(options, target)
     return close_exchange_command(options, key, target)
+
+
+def require_granted(options, key, channel):
+    if not ChannelGrants().permits(options, key, channel):
+        raise ValueError(identity.CHANNEL_NOT_GRANTED)
 
 
 def close_exchange_command(options, key, target):
@@ -2115,26 +2227,34 @@ def client_status(options, key):
         response.raise_for_status()
         if response.json() != {'status': 'ready'}:
             raise ValueError('status_invalid')
+        channels = read_grants(client, options, key)
     session_status = 'selected' if options.session_id else 'session_missing'
     if options.session_id is None and options.client is None and sum(bool(os.getenv(name)) for name in SESSION_VARIABLES.values()) > 1:
         session_status = 'session_ambiguous'
     result = {'status': 'ready', 'url': options.url, 'session_id': options.session_id,
               'service': 'ready', 'client_version': archive_version(getattr(__spec__, 'loader', None)),
               'session': session_status,
-              'key_path': options.key_file, 'exchange': 'absent', 'last_callback': None}
+              'key_path': options.key_file, 'granted_channels': channels, 'exchange': 'absent', 'last_callback': None}
     reception, callback, _ = reception_report(options)
     if options.session_id:
         directory = exchange.session_directory(options.state_dir, options.session_id)
         result['state_path'] = str(directory)
         topics = []
         for path, state in exchange.read_states(options.state_dir, options.session_id):
-            topics.append({**state, 'state': 'not_listening' if state['deadline'] <= time.time() else 'live',
+            topics.append({**state, 'state': topic_reception(state, channels),
                            'processing': 'pending' if state['pending'] else 'idle'})
         result['topics'] = topics
         if topics:
             result['exchange'] = 'live' if any(topic['state'] == 'live' for topic in topics) else 'not_listening'
         result['last_callback'] = callback
     print(json.dumps({**result, **reception, **name_check(options)}))
+
+
+def topic_reception(state, channels):
+    """A topic on a channel the key is not granted is not polled, whatever its deadline."""
+    if channels is not None and state['channel'] not in channels:
+        return 'not_granted'
+    return 'not_listening' if state['deadline'] <= time.time() else 'live'
 
 
 def name_check(options):
@@ -2599,7 +2719,7 @@ def main():
     except KeyboardInterrupt:
         pass
     except httpx.HTTPStatusError as error:
-        print('channel client failed: ' + ('unauthorized401' if error.response.status_code == 401 else 'HTTP ' + str(error.response.status_code)), file=sys.stderr)
+        print('channel client failed: ' + refusal_code(error.response), file=sys.stderr)
         sys.exit(1)
     except httpx.TransportError as error:
         cause = ' cause=certificate_not_trusted' if certificate_not_trusted(error) else ''
@@ -2607,7 +2727,7 @@ def main():
         sys.exit(1)
     except ValueError as error:
         safe = str(error)
-        allowed = ('key_', 'session_', 'sender_', 'recipient_', 'status_', 'unauthorized401', 'HTTP ')
+        allowed = ('key_', 'session_', 'sender_', 'recipient_', 'status_', 'unauthorized401', 'HTTP ', identity.CHANNEL_NOT_GRANTED)
         print('channel client failed: ' + (safe if safe.startswith(allowed) else 'invalid_input_or_state'), file=sys.stderr)
         sys.exit(1)
     except Exception:

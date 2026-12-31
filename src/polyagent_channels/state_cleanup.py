@@ -19,8 +19,9 @@ LEGACY_LOCK_FILES = {'root': ('.install.lock', '.lifecycle.lock'),
                      'project': ('.claude/settings.local.json.channels.lock', '.codex/hooks.json.channels.lock')}
 DIAGNOSTIC_REQUIRED_FIELDS = frozenset({'timestamp', 'state', 'session_id'})
 DIAGNOSTIC_OPTIONAL_FIELDS = frozenset({'callback_id', 'owner_pid', 'outage'})
+NOT_GRANTED_STATE = 'not_granted'
 DIAGNOSTIC_STATES = frozenset({'absent', 'expired', 'starting', 'wait', 'waiting', 'callback_observed', 'peer',
-                               'error', 'config_error', 'notify_failed', 'notified'})
+                               'error', 'config_error', 'notify_failed', 'notified', NOT_GRANTED_STATE})
 OUTAGE_FIELDS = frozenset({'since', 'told', 'cause'})
 
 

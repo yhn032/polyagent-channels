@@ -1,22 +1,12 @@
 """Connection observations use isolated fake storage, never a running service."""
 import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from redis.exceptions import RedisError
 
 from polyagent_channels import persistence
-
-
-@pytest.fixture
-def session_storage(storage):
-    storage.time.return_value = (1700, 123000)
-    transaction = MagicMock()
-    transaction.__aenter__.return_value = transaction
-    transaction.execute = AsyncMock()
-    storage.pipeline = MagicMock(return_value=transaction)
-    return storage, transaction
+from polyagent_channels.access import EveryChannel, GrantedChannels
 
 
 def stored_session(session_id='synthetic-session', **updates):
@@ -42,7 +32,7 @@ def test_lease_stores_atomic_expiring_observation_and_preserves_omitted_labels(s
         {'session_id': 'synthetic-session', 'client': 'codex', 'name': 'Synthetic peer', 'state': 'waiting',
          'topics': None, 'ttl_seconds': 90, 'last_seen_ms': 1700123, 'expires_at_ms': 1790123},
         {'transaction': True},
-        {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90},
+        {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'owner': 'key:shared'},
         ('channels:session:synthetic-session', 90))
 
 
@@ -52,7 +42,7 @@ def test_lease_accepts_client_and_name_labels(session_storage):
     asyncio.run(persistence.lease_session('synthetic-session', 'connected', 600, client='cli', name='peer'))
     assert transaction.hset.call_args.kwargs['mapping'] == {
         'session_id': 'synthetic-session', 'client': 'cli', 'name': 'peer', 'state': 'connected',
-        'ttl_seconds': 600}
+        'ttl_seconds': 600, 'owner': 'key:shared'}
 
 
 @pytest.mark.parametrize('topics', [[], ['general/main'], [f'room-{number}/main' for number in range(16)]])
@@ -112,7 +102,7 @@ def test_list_sessions_excludes_expired_closed_and_expired_during_scan(session_s
         stored_session('expired'), 0,
         stored_session('closed', state='closed'), 90000,
         {}, -2, stored_session('live'), 90000, (1700, 123000)]
-    result = asyncio.run(persistence.list_sessions())
+    result = asyncio.run(persistence.list_sessions(EveryChannel()))
     assert result == {'sessions': [{'session_id': 'live', 'client': None, 'name': None, 'state': 'waiting',
                                    'topics': None, 'ttl_seconds': 90, 'last_seen_ms': 1700123, 'expires_at_ms': 1790123}]}
 
@@ -127,14 +117,14 @@ def test_list_sessions_sorts_by_session_id(session_storage, monkeypatch):
     transaction.execute.return_value = [
         stored_session('zulu'), 90000, stored_session('alpha'), 90000,
         stored_session('mike'), 90000, (1700, 123000)]
-    result = asyncio.run(persistence.list_sessions())
+    result = asyncio.run(persistence.list_sessions(EveryChannel()))
     assert [record['session_id'] for record in result['sessions']] == ['alpha', 'mike', 'zulu']
 
 
 REMEMBERED_MS = persistence.REMEMBERED_SESSION_SECONDS * 1000
 
 
-def listed_sessions(session_storage, monkeypatch, leases, remembered):
+def listed_sessions(session_storage, monkeypatch, leases, remembered, viewer=None):
     """Serve lease rows under channels:session:* and remembered rows under channels:remembered:*; the transaction
     answers each queued command for the key it names."""
     storage, transaction = session_storage
@@ -150,7 +140,7 @@ def listed_sessions(session_storage, monkeypatch, leases, remembered):
     transaction.hgetall.side_effect = lambda key: queued.append(stored[key][0])
     transaction.pttl.side_effect = lambda key: queued.append(stored[key][1])
     transaction.execute.side_effect = lambda: [*queued, (1700, 123000)]
-    return asyncio.run(persistence.list_sessions())['sessions']
+    return asyncio.run(persistence.list_sessions(viewer or EveryChannel()))['sessions']
 
 
 def remembered_row(session_id, age_ms, **updates):
@@ -185,11 +175,30 @@ def test_away_listing_excludes_sessions_superseded_or_not_listening(session_stor
     assert [(session['session_id'], session['state']) for session in sessions] == sorted([*expected, ('control', 'away')])
 
 
+def room_row(session_id, age_ms, topics, **updates):
+    return {**stored_session(session_id, name='alice', topics=json.dumps(topics)), **updates}, REMEMBERED_MS - age_ms
+
+
+@pytest.mark.parametrize('viewer,expected', [(EveryChannel(), []), (GrantedChannels('room-x-token', ['room-x']), [('alice-x', 'away')])],
+                         ids=['shared-key', 'room-x-token'])
+def test_a_name_announced_in_another_room_neither_takes_it_nor_hides_an_away_row(session_storage, monkeypatch, viewer, expected):
+    remembered = [room_row('alice-x', 9000, ['room-x/main']), room_row('alice-y', 5000, ['room-y/main'], state='closed')]
+    sessions = listed_sessions(session_storage, monkeypatch, [], remembered, viewer)
+    assert [(session['session_id'], session['state']) for session in sessions] == expected
+
+
+def test_a_token_sees_only_the_topics_of_its_rooms(session_storage, monkeypatch):
+    leases = [(stored_session('both', topics=json.dumps(['room-x/main', 'room-secret/plan'])), 90000),
+              (stored_session('elsewhere', topics=json.dumps(['room-secret/plan'])), 90000)]
+    sessions = listed_sessions(session_storage, monkeypatch, leases, [], GrantedChannels('room-x-token', ['room-x']))
+    assert [(session['session_id'], session['topics']) for session in sessions] == [('both', ['room-x/main'])]
+
+
 def test_lease_remembers_the_session_in_the_same_transaction(session_storage):
     storage, transaction = session_storage
     transaction.execute.return_value = [1, True, 1, True, stored_session(), 90000, (1700, 123000)]
     asyncio.run(persistence.lease_session('synthetic-session', 'waiting', 90, name='peer'))
-    record = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'name': 'peer'}
+    record = {'session_id': 'synthetic-session', 'state': 'waiting', 'ttl_seconds': 90, 'name': 'peer', 'owner': 'key:shared'}
     assert (storage.pipeline.call_args.kwargs, [call.args for call in transaction.expire.call_args_list],
             [call.kwargs['mapping'] for call in transaction.hset.call_args_list],
             [(call.args, call.kwargs) for call in transaction.copy.call_args_list]) == (

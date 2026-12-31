@@ -15,6 +15,9 @@ CURSOR_PATTERN = '[0-9]{1,20}-[0-9]{1,20}'
 SESSION_ID_PATTERN = rf'[A-Za-z0-9._:-]{{1,{MAX_SESSION_ID_LENGTH}}}'
 CURSOR_PART_MAX = 2**64 - 1
 MAX_SESSION_TOPICS = 16
+# Refusal codes of room access: the service answers them with 403 and the client reports them.
+CHANNEL_NOT_GRANTED = 'channel_not_granted'
+SESSION_NOT_OWNED = 'session_not_owned'
 
 
 def topic_label(channel, conversation_id):

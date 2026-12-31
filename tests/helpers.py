@@ -1,4 +1,6 @@
 """Shared helpers for exchange and membership tests."""
+import httpx
+
 from polyagent_channels import exchange, membership
 
 
@@ -19,3 +21,10 @@ def record_delivery(path, page_cursor, shown_ids):
         updated = exchange.delivered_read(exchange.existing_state(path), page_cursor, shown_ids)
         exchange.write_state(path, updated)
     return updated
+
+
+def ready_service(request):
+    """A service that is ready and answers the shared key's grants: every channel."""
+    if request.url.path == '/access':
+        return httpx.Response(200, json={'channels': None})
+    return httpx.Response(200, json={'status': 'ready'})

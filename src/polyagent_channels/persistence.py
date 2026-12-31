@@ -7,12 +7,13 @@ import re
 import time
 from importlib.resources import files
 
+from polyagent_channels import identity
 from polyagent_channels.identity import (DEFAULT_CONVERSATION, MAX_IDENTIFIER_LENGTH, MAX_SESSION_TOPICS, is_cursor_form,
                                          is_identifier, validate_member_label, validate_sender, validate_session_id,
                                          validate_topics, within_cursor_range)
 
 from redis.asyncio import Redis
-from redis.exceptions import RedisError, ResponseError
+from redis.exceptions import RedisError, ResponseError, WatchError
 
 
 DEFAULT_REDIS_URL = 'redis://127.0.0.1:6379/0'
@@ -56,6 +57,22 @@ REMEMBERED_KEY = 'channels:remembered:'
 REMEMBERED_SESSION_DAYS = 7
 REMEMBERED_SESSION_SECONDS = REMEMBERED_SESSION_DAYS * 86_400
 MAX_CLIENT_LABEL_BYTES = 64
+SHARED_KEY_OWNER = 'key:shared'
+SESSION_NOT_OWNED = identity.SESSION_NOT_OWNED
+SESSION_CONTENDED = 'session_contended'
+RELEASED_OWNER = 'released'
+# Marks each stored copy of a session as released, creating no record for a session that has none.
+RELEASE = """
+local released = 0
+for _, key in ipairs(KEYS) do
+  if redis.call('EXISTS', key) == 1 then
+    redis.call('HSET', key, 'owner', ARGV[1])
+    released = 1
+  end
+end
+return released
+"""
+LEASE_ATTEMPTS = 8
 STORAGE_STATE_REPLIES = frozenset({
     'Invalid message lifecycle arguments', 'Unsupported message storage version', 'Message clock must be empty',
     'Invalid message byte counter', 'Missing message clock', 'Stream ID exhausted',
@@ -89,6 +106,14 @@ async def ping_storage():
 
 async def close_storage():
     await redis.aclose()
+
+
+class SessionNotOwned(PermissionError):
+    """Another bearer announced this session ID while it is remembered."""
+
+
+class SessionContended(RuntimeError):
+    """Announcements of one session ID kept changing it while this one checked its owner."""
 
 
 class StorageStateError(RedisError):
@@ -169,8 +194,12 @@ async def channel_cursor(channel: str) -> dict:
 
 
 async def lease_session(session_id: str, state: str, ttl_seconds: int,
-                        client: str | None = None, name: str | None = None, topics: list[str] | None = None) -> dict:
-    """Record a bounded, asserted observation, not model liveness or verified identity."""
+                        client: str | None = None, name: str | None = None, topics: list[str] | None = None,
+                        owner: str = SHARED_KEY_OWNER, granted: frozenset | None = None) -> dict:
+    """Record a bounded, asserted observation, not model liveness or verified identity. The first bearer to announce
+    a session ID owns it while it is remembered; another bearer's announcement of it is refused until the operator
+    releases it. GRANTED, the owner's channels (None for every channel), bounds the topics kept from earlier
+    announcements when this one names none."""
     validate_session_id(session_id)
     if not isinstance(state, str) or state not in SESSION_STATES:
         raise ValueError('state must be ' + ', '.join(SESSION_STATES[:-1]) + ' or ' + SESSION_STATES[-1])
@@ -189,9 +218,27 @@ async def lease_session(session_id: str, state: str, ttl_seconds: int,
     if topics is not None:
         validate_topics(topics)
         record['topics'] = json.dumps(topics)
+    record['owner'] = owner
+    for _ in range(LEASE_ATTEMPTS):
+        try:
+            return await store_lease(session_id, record, ttl_seconds, granted)
+        except WatchError:
+            continue
+    raise SessionContended(SESSION_CONTENDED)
+
+
+async def store_lease(session_id, record, ttl_seconds, granted):
     key = SESSION_KEY + session_id
     remembered = REMEMBERED_KEY + session_id
     async with redis.pipeline(transaction=True) as transaction:
+        await transaction.watch(remembered)
+        owner, known, topics = await transaction.hmget(remembered, 'owner', 'session_id', 'topics')
+        if recorded_owner(owner, known) not in (None, record['owner']):
+            raise SessionNotOwned(SESSION_NOT_OWNED)
+        transaction.multi()
+        kept = granted_topics(topics, granted)
+        if 'topics' not in record and kept is not None:
+            transaction.hset(remembered, 'topics', kept)
         # The remembered copy outlives the lease, so a session that stops renewing during a long turn stays addressable.
         transaction.hset(remembered, mapping=record)
         transaction.expire(remembered, REMEMBERED_SESSION_SECONDS)
@@ -204,11 +251,29 @@ async def lease_session(session_id: str, state: str, ttl_seconds: int,
     return session_record(*results[-3:])
 
 
+def recorded_owner(owner, known):
+    """The owner of a remembered record, None when there is none or the operator released it. A record stored before
+    owners were kept was announced with the shared key, so it stays the shared key's until it is released."""
+    if owner == RELEASED_OWNER:
+        return None
+    if owner is not None or known is None:
+        return owner
+    return SHARED_KEY_OWNER
+
+
+def granted_topics(stored, granted):
+    """The stored topics JSON limited to GRANTED channels, or None when every stored topic may stay."""
+    if stored is None or granted is None:
+        return None
+    return json.dumps([topic for topic in json.loads(stored) if topic.split('/')[0] in granted])
+
+
 def session_record(fields, remaining_ms, now):
     seconds, microseconds = now
     expires_at_ms = seconds * 1000 + microseconds // 1000 + remaining_ms
     ttl_seconds = int(fields['ttl_seconds'])
-    return {**fields, 'client': fields.get('client'), 'name': fields.get('name'),
+    shown = {field: value for field, value in fields.items() if field != 'owner'}
+    return {**shown, 'client': fields.get('client'), 'name': fields.get('name'),
             'topics': json.loads(fields['topics']) if 'topics' in fields else None,
             'ttl_seconds': ttl_seconds, 'last_seen_ms': expires_at_ms - ttl_seconds * 1000,
             'expires_at_ms': expires_at_ms}
@@ -219,17 +284,30 @@ def remembered_record(fields, remaining_ms, now):
     return session_record({**fields, 'ttl_seconds': str(REMEMBERED_SESSION_SECONDS)}, remaining_ms, now)
 
 
-async def list_sessions() -> dict:
-    """List unexpired lease observations and away sessions; absent sessions may simply be disconnected."""
+async def list_sessions(viewer) -> dict:
+    """List unexpired lease observations and away sessions that VIEWER may see, as it may see them; absent sessions
+    may simply be disconnected. Names and away rows are decided among those sessions only, so a session the viewer
+    cannot see neither takes a name nor hides an away row."""
     lease_keys = [key async for key in redis.scan_iter(match=SESSION_KEY + '*', count=100)]
     remembered_keys = [key async for key in redis.scan_iter(match=REMEMBERED_KEY + '*', count=100)]
     stored, now = await stored_sessions(lease_keys + remembered_keys)
-    live = {fields['session_id']: session_record(fields, remaining_ms, now)
-            for fields, remaining_ms in unexpired(stored[:len(lease_keys)])}
-    remembered = {fields['session_id']: remembered_record(fields, remaining_ms, now)
-                  for fields, remaining_ms in unexpired(stored[len(lease_keys):])}
+    live = visible_records(viewer, [session_record(fields, remaining_ms, now)
+                                    for fields, remaining_ms in unexpired(stored[:len(lease_keys)])])
+    remembered = visible_records(viewer, [remembered_record(fields, remaining_ms, now)
+                                          for fields, remaining_ms in unexpired(stored[len(lease_keys):])])
     listed = {**away_records(live, remembered), **open_records(live)}
     return {'sessions': [listed[key] for key in sorted(listed)]}
+
+
+def visible_records(viewer, records):
+    return {record['session_id']: viewer.shown(record) for record in records if viewer.visible(record)}
+
+
+async def release_session(session_id: str) -> dict:
+    """Forget which bearer owns SESSION_ID, so that the next bearer to announce it owns it."""
+    validate_session_id(session_id)
+    released = await redis.eval(RELEASE, 2, REMEMBERED_KEY + session_id, SESSION_KEY + session_id, RELEASED_OWNER)
+    return {'session_id': session_id, 'released': bool(released)}
 
 
 async def stored_sessions(keys):

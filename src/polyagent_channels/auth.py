@@ -5,11 +5,18 @@ import re
 import secrets
 from pathlib import Path
 
+from redis.exceptions import RedisError
 from starlette.responses import JSONResponse
+
+from polyagent_channels.access import EveryChannel, token_access
 
 
 ERRORS = {400: 'invalid Content-Length', 401: 'Unauthorized', 411: 'Content-Length required',
           413: 'request exceeds size limit', 503: 'Redis unavailable'}
+ACCESS_SCOPE = 'channels.access'
+DEFAULT_KEY_FILE = '.env/channel.key'
+BEARER = b'Bearer '
+
 KEY_MIN_LENGTH = 32
 KEY_CHARACTERS = '[!-~]+'  # printable ASCII without space: clients send the key in an HTTP header
 
@@ -32,7 +39,7 @@ def checked_key(key):
 
 
 def load_key():
-    path = Path(os.environ.get('CHANNEL_KEY_FILE', '.env/channel.key'))
+    path = Path(os.environ.get('CHANNEL_KEY_FILE', DEFAULT_KEY_FILE))
     prepare_key_directory(path.parent)
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -61,9 +68,22 @@ class CredentialAuth:
             return await self.reject(scope, receive, send, body_status)
         authorizations = [value for name, value in scope.get('headers', []) if name == b'authorization']
         supplied = authorizations[0] if len(authorizations) == 1 else b''
-        if not hmac.compare_digest(supplied, self.authorization):
+        try:
+            access = await self.bearer_access(supplied)
+        except RedisError:
+            return await self.reject(scope, receive, send, 503)
+        if access is None:
             return await self.reject(scope, receive, send)
-        return await self.application(scope, receive, send)
+        return await self.application({**scope, ACCESS_SCOPE: access}, receive, send)
+
+    async def bearer_access(self, supplied):
+        """The shared key reaches everything; another bearer is looked up as an installation token."""
+        if hmac.compare_digest(supplied, self.authorization):
+            return EveryChannel()
+        token = supplied.removeprefix(BEARER)
+        if token == supplied or not re.fullmatch(KEY_CHARACTERS.encode(), token):
+            return None
+        return await token_access(token.decode('ascii'))
 
     def mcp_body_status(self, scope):
         if (scope['type'], scope.get('method'), scope['path']) != ('http', 'POST', '/mcp'):

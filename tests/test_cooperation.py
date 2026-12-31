@@ -20,7 +20,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from helpers import open_exchange, record_delivery
+from helpers import open_exchange, ready_service, record_delivery
 from polyagent_channels import cli, exchange
 from polyagent_channels.client_config import apply_config
 from polyagent_channels.native_settings import canonical_path, wrapper_content
@@ -579,10 +579,12 @@ def test_hook_stdin_owns_the_session_and_other_events_do_nothing(tmp_path, monke
 
 
 def peer_stream(rows):
-    """A synthetic service: presence, cursor and stream pages."""
+    """A synthetic service: presence, the shared key's grants, cursor and stream pages."""
     def handler(request):
         if request.url.path == '/sessions':
             return httpx.Response(200, json={'session': json.loads(request.content)})
+        if request.url.path == '/access':
+            return httpx.Response(200, json={'channels': None})
         if request.url.path.endswith('/cursor'):
             return httpx.Response(200, json={'cursor': '0-0', 'time_ms': 1})
         cursor = exchange.cursor_order(request.url.params['cursor'])
@@ -1015,7 +1017,7 @@ def test_clear_unlists_the_earlier_session_and_its_receiver_never_lists_it_again
     def cleared_meanwhile(request):
         if request.url.path == '/sessions':
             return record(request)
-        if not presence or presence[-1][0] != 'cleared':
+        if request.url.path.endswith('/messages') and (not presence or presence[-1][0] != 'cleared'):
             presence.append(('cleared', end_window(tmp_path, monkeypatch, window, session='session-before-clear')))
             cli.remember_client_session(argparse.Namespace(state_dir=str(tmp_path), session_id='session-after-clear'))
         return stream.handle_request(request)
@@ -1849,7 +1851,7 @@ def test_agy_client_status_reads_callback_and_reception_from_one_snapshot(tmp_pa
             return original(options)
 
         monkeypatch.setattr(cli, 'last_callback', counting_callback)
-        use_transport(monkeypatch, httpx.MockTransport(lambda request: httpx.Response(200, json={'status': 'ready'})))
+        use_transport(monkeypatch, httpx.MockTransport(ready_service))
         monkeypatch.setenv('AGY_PID', '22222')
         selected = agy_installed_options(tmp_path, monkeypatch)
         cli.client_status(selected, 'synthetic-key')
@@ -2125,6 +2127,8 @@ def test_two_clients_complete_an_exchange_through_the_http_contract(tmp_path, mo
         assert request.headers['Authorization'] == 'Bearer synthetic-shared-key'
         if request.url.path == '/sessions':
             return httpx.Response(200, json={'session': json.loads(request.content)})
+        if request.url.path == '/access':
+            return httpx.Response(200, json={'channels': None})
         if request.url.path.endswith('/cursor'):
             return httpx.Response(200, json={'cursor': rows[-1]['id'] if rows else '0-0', 'time_ms': 1})
         if request.method == 'POST':
@@ -2273,6 +2277,9 @@ def make_synthetic_codex_server(peer_messages, peer_event):
             parsed = urlsplit(self.path)
             if parsed.path == '/status':
                 self.send_json(200, {'status': 'ready'})
+                return
+            if parsed.path == '/access':  # the shared key, which reaches every channel
+                self.send_json(200, {'channels': None})
                 return
             if parsed.path.endswith('/cursor'):
                 self.send_json(200, {'cursor': '0-0', 'time_ms': 1000})
@@ -3216,6 +3223,7 @@ def test_watch_during_failed_connect_never_joins_failed_topic(tmp_path, monkeypa
         return '0-0'
 
     monkeypatch.setattr(cli, 'service_cursor', fake_cursor)
+    monkeypatch.setattr(cli, 'granted_channels', lambda opts, key: None)
     original_write_state = exchange.write_state
     watcher_started = Event()
     remembered_during_race = []
